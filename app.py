@@ -24,11 +24,35 @@ except ImportError:
 # ------------------------------------------------------------------------------
 DB_PATH = "candidate_evaluator.db"
 MODEL_VERSION = "openai/gpt-oss-20b"
-LOGIC_VERSION = "v18.3-Universal-Semantic-Extraction-Hybrid-PII-Security"
+LOGIC_VERSION = "v18.4-Universal-Semantic-Extraction-Hybrid-PII-Security"
+
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
 
 # ------------------------------------------------------------------------------
-# PRE-TRANSLATION LANGUAGE-INDEPENDENT PII MASKING (SECURITY LAYER 1)
+# TEXT NORMALIZATION & PRE-TRANSLATION PII MASKING (SECURITY LAYER 1)
 # ------------------------------------------------------------------------------
+def normalize_extracted_text(text: str) -> str:
+    """Separates jammed date ranges (e.g., 05/201405/2018 -> 05/2014 - 05/2018) and cleans spacing."""
+    if not text:
+        return ""
+    text = re.sub(r'(\b\d{1,2}/\d{4})(\d{1,2}/\d{4}\b)', r'\1 - \2', text)
+    text = re.sub(r'(\b\d{1,2}/\d{4})(Present|Current|Till Date|To Date|Ongoing)\b', r'\1 - \2', text, flags=re.IGNORECASE)
+    text = re.sub(r'([A-Za-z])(\d{1,2}/\d{4})', r'\1 \2', text)
+    return text
+
 def mask_language_independent_pii(text: str) -> str:
     """Masks emails, phones, URLs, and govt IDs locally before sending text to LLM."""
     if not text:
@@ -49,16 +73,21 @@ def mask_language_independent_pii(text: str) -> str:
 # FAST LANGUAGE PRE-CHECK (TO SHOW TRANSLATION SPINNER ONLY WHEN NEEDED)
 # ------------------------------------------------------------------------------
 def detect_language_fast(text: str, groq_api_key: str) -> str:
-    """Quickly detects if text is English or another language before running full translation."""
+    """Accurately detects English vs non-English across any CV or JD layout."""
     if not text or not text.strip():
         return "English"
     
-    sample = text[:600].lower()
-    english_markers = ["experience", "education", "skills", "summary", "work", "project", "responsibilities", "requirements", "the", "and", "with"]
+    sample = text[:2000].lower()
+    english_markers = [
+        "experience", "education", "skills", "summary", "work", "project",
+        "responsibilities", "requirements", "developer", "engineer", "architect",
+        "manager", "consultant", "university", "bachelor", "master", "present",
+        "the", "and", "with", "for", "using"
+    ]
     matches = sum(1 for word in english_markers if re.search(rf'\b{word}\b', sample))
     non_ascii_ratio = sum(1 for c in sample if ord(c) > 127) / max(len(sample), 1)
     
-    if matches >= 3 and non_ascii_ratio < 0.02:
+    if matches >= 3 and non_ascii_ratio < 0.05:
         return "English"
     
     if not groq_api_key:
@@ -69,20 +98,21 @@ def detect_language_fast(text: str, groq_api_key: str) -> str:
         completion = client.chat.completions.create(
             model=MODEL_VERSION,
             messages=[
-                {"role": "system", "content": "Identify the primary language of the text. Reply with ONLY the language name (e.g., English, Spanish, German, French)."},
-                {"role": "user", "content": text[:500]}
+                {"role": "system", "content": "Identify the primary language of the text. Reply with ONLY one word: the language name (e.g., English, Spanish, German, French)."},
+                {"role": "user", "content": text[:1000]}
             ],
             temperature=0.0,
-            max_tokens=15
+            max_tokens=10
         )
-        return completion.choices[0].message.content.strip().replace(".", "")
+        lang = completion.choices[0].message.content.strip().split()[0].replace(".", "")
+        return lang if lang else "English"
     except Exception:
         return "English"
 
 # ------------------------------------------------------------------------------
 # UNIVERSAL MULTILINGUAL TRANSLATION & STRUCTURED TIMELINE EXTRACTION
 # ------------------------------------------------------------------------------
-def translate_and_extract_cv_structure(text: str, groq_api_key: str) -> tuple[str, str, dict]:
+def translate_and_extract_cv_structure(text: str, groq_api_key: str, is_english: bool = True) -> tuple[str, str, dict]:
     empty_timeline = {
         "fulltime_roles": [],
         "internship_roles": [],
@@ -96,30 +126,26 @@ def translate_and_extract_cv_structure(text: str, groq_api_key: str) -> tuple[st
     if not groq_api_key:
         return text, "Unknown (No API Key)", empty_timeline
 
-    system_prompt = (
-        "You are an expert multilingual HR data parser and translator. "
-        "Your job is to: "
-        "1) Detect the document's primary language and translate the entire text accurately into English. "
-        "2) Extract structured timeline intervals into strict JSON. "
-        "CRITICAL EXTRACTION & NORMALIZATION RULES: "
-        "- Preserve any existing redaction tokens like [REDACTED_EMAIL], [REDACTED_PHONE], [REDACTED_URL], [REDACTED_GOVT_ID] intact without altering them. "
-        "- Translate all foreign month abbreviations (e.g., 'Ago' for August, 'Fév' for February) into standard English abbreviations ('Aug', 'Feb') or numeric format before parsing. "
-        "- Normalize all start and end dates strictly to 'MM/YYYY' or 'YYYY' format, and use 'Present' for ongoing roles/studies. "
-        "- 'fulltime_roles': Include ONLY paid, formal full-time or contract employment at a company/organization. "
-        "- 'internship_roles': Include ONLY formal internships, apprenticeships, or industrial traineeships. "
-        "- STRICT EXCLUSIONS: NEVER include university degrees, master's/bachelor's programs, academic projects, personal projects, hackathons, awards, or certifications in 'fulltime_roles' or 'internship_roles'. Put degrees/studies ONLY in 'education_entries'. "
-        "Return ONLY valid JSON."
-    )
-
-    user_prompt = f"""Analyze, translate, and extract structured timelines from this CV:
+    if is_english:
+        system_prompt = (
+            "You are an expert HR data parser. Extract all employment and education timelines into strict JSON. "
+            "CRITICAL RULES:\n"
+            "- Normalize all start and end dates to 'MM/YYYY' or 'YYYY', using 'Present' for ongoing roles/studies.\n"
+            "- If a single string contains two dates (e.g. '05/2014 - 05/2018'), split them properly into 'start' and 'end'.\n"
+            "- 'fulltime_roles': Include ALL paid full-time, contract, or consulting roles.\n"
+            "- 'internship_roles': Include ONLY formal internships, apprenticeships, or industrial traineeships.\n"
+            "- 'education_entries': Include university degrees/diplomas ONLY.\n"
+            "- STRICT EXCLUSIONS: NEVER include academic projects, personal projects, hackathons, awards, or certifications in roles.\n"
+            "- 'stated_total_experience_years': Extract explicit years if stated (e.g., '14+ years' -> 14.0), else 0.0.\n"
+            "Return ONLY valid JSON."
+        )
+        user_prompt = f"""Extract structured timelines from this English CV:
 
 --- CV TEXT ---
-{text[:6000]}
+{text[:8000]}
 
 Return ONLY valid JSON matching this exact schema:
 {{
-  "detected_language": "Language Name (e.g., Spanish, English, German)",
-  "translated_text": "Complete English translation of the CV...",
   "fulltime_roles": [
     {{"title": "Job Title", "company": "Company Name", "start": "MM/YYYY or YYYY", "end": "MM/YYYY or YYYY or Present"}}
   ],
@@ -132,6 +158,40 @@ Return ONLY valid JSON matching this exact schema:
   "stated_total_experience_years": 0.0
 }}
 """
+    else:
+        system_prompt = (
+            "You are an expert multilingual HR data parser and translator. "
+            "Extract structured timeline intervals FIRST, then translate the entire text accurately into English. "
+            "CRITICAL RULES:\n"
+            "- Preserve any existing redaction tokens like [REDACTED_EMAIL], [REDACTED_PHONE], [REDACTED_URL], [REDACTED_GOVT_ID] intact.\n"
+            "- Translate all dates into standard English formats ('MM/YYYY', 'YYYY', or 'Present').\n"
+            "- 'fulltime_roles': Include ALL paid full-time, contract, or consulting roles.\n"
+            "- 'internship_roles': Include ONLY formal internships or traineeships.\n"
+            "- 'education_entries': Include degrees/diplomas ONLY.\n"
+            "Return ONLY valid JSON."
+        )
+        user_prompt = f"""Extract structured timelines and translate this CV into English:
+
+--- CV TEXT ---
+{text[:6000]}
+
+Return ONLY valid JSON matching this exact schema:
+{{
+  "detected_language": "Language Name (e.g., Spanish, German, French)",
+  "fulltime_roles": [
+    {{"title": "Job Title", "company": "Company Name", "start": "MM/YYYY or YYYY", "end": "MM/YYYY or YYYY or Present"}}
+  ],
+  "internship_roles": [
+    {{"title": "Intern Title", "company": "Company Name", "start": "MM/YYYY or YYYY", "end": "MM/YYYY or YYYY or Present"}}
+  ],
+  "education_entries": [
+    {{"degree": "Degree Name", "institution": "University Name", "start": "MM/YYYY or YYYY", "end": "MM/YYYY or YYYY or Present"}}
+  ],
+  "stated_total_experience_years": 0.0,
+  "translated_text": "Complete English translation of the CV..."
+}}
+"""
+
     try:
         client = Groq(api_key=groq_api_key.strip())
         completion = client.chat.completions.create(
@@ -141,7 +201,7 @@ Return ONLY valid JSON matching this exact schema:
                 {"role": "user", "content": user_prompt}
             ],
             temperature=0.0,
-            max_tokens=4000
+            max_tokens=4096
         )
         content = completion.choices[0].message.content.strip()
         if "```json" in content:
@@ -150,10 +210,10 @@ Return ONLY valid JSON matching this exact schema:
             content = content.split("```")[1].split("```")[0].strip()
 
         parsed = json.loads(repair_json(content))
-        detected_lang = parsed.get("detected_language", "English")
-        translated_text = parsed.get("translated_text", text)
+        detected_lang = "English" if is_english else parsed.get("detected_language", "English")
+        translated_text = text if is_english else parsed.get("translated_text", text)
 
-        if len(text) > 6000 and "english" not in detected_lang.lower():
+        if not is_english and len(text) > 6000 and "english" not in detected_lang.lower():
             full_prompt = f"Translate the following {detected_lang} document to English, preserving any [REDACTED_*] tokens. Output ONLY the translated text:\n\n{text}"
             full_completion = client.chat.completions.create(
                 model=MODEL_VERSION,
@@ -162,7 +222,7 @@ Return ONLY valid JSON matching this exact schema:
                     {"role": "user", "content": full_prompt}
                 ],
                 temperature=0.0,
-                max_tokens=4000
+                max_tokens=4096
             )
             translated_text = full_completion.choices[0].message.content.strip()
 
@@ -173,8 +233,9 @@ Return ONLY valid JSON matching this exact schema:
             "stated_total_experience_years": float(parsed.get("stated_total_experience_years", 0.0) or 0.0)
         }
         return translated_text, detected_lang, timeline_data
-    except Exception:
-        return text, "English (Fallback)", empty_timeline
+    except Exception as e:
+        st.warning(f"⚠️ Timeline extraction fallback triggered: {e}")
+        return text, "English" if is_english else "English (Fallback)", empty_timeline
 
 
 def detect_and_translate_jd(text: str, groq_api_key: str) -> tuple[str, str]:
@@ -302,48 +363,72 @@ def format_time_gap(value):
     except (ValueError, TypeError):
         return str(value)
 
+def _normalize_year(y_str: str) -> int | None:
+    y = int(y_str)
+    if len(y_str) == 2:
+        y = 1900 + y if y >= 70 else 2000 + y
+    return y if 1950 <= y <= 2035 else None
+
 def parse_date_str(date_str: str, is_end: bool = False):
     if not date_str:
         return None
-    date_str = str(date_str).replace("'", "").replace("`", "").strip().lower()
-    if any(kw in date_str for kw in ["present", "current", "till date", "continuing", "now", "today"]):
+
+    s = str(date_str).strip().lower()
+    s = re.sub(r"[`'’‘]", "", s)
+
+    # 1. Present / ongoing markers
+    if any(re.search(rf"\b{kw}\b", s) for kw in ["present", "current", "till date", "to date", "continuing", "ongoing", "now", "today"]):
         return datetime.datetime.now()
-    
-    match = re.search(r'([a-z]+)\.?\s*[\'`]?(\d{2,4})', date_str)
-    if match:
-        month_str, year_str = match.groups()
-        if len(year_str) == 2:
-            year_int = int(year_str)
-            year_str = f"19{year_str}" if year_int >= 70 else f"20{year_str}"
-        try:
-            month = 0
-            month_lower = month_str[:3]
-            months_list = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
-            if month_lower in months_list:
-                month = months_list.index(month_lower) + 1
-            if month > 0:
-                return datetime.datetime(int(year_str), month, 1)
-        except ValueError:
-            pass
 
-    match_num = re.search(r'(\d{1,2})[/\-\.](\d{2,4})', date_str)
-    if match_num:
-        m, y = match_num.groups()
-        if len(y) == 2:
-            y = f"19{y}" if int(y) >= 70 else f"20{y}"
-        try:
-            m_int = int(m)
-            if 1 <= m_int <= 12:
-                return datetime.datetime(int(y), m_int, 1)
-        except ValueError:
-            pass
+    # 2. If a range string slipped into a single field (e.g., "05/2018 - 07/2024" or "2018 to 2022")
+    range_parts = re.split(r"\s*(?:–|—|-|to|until|through)\s*", s)
+    if len(range_parts) >= 2 and any(re.search(r"\d{2,4}", p) for p in range_parts):
+        target_part = range_parts[-1] if is_end else range_parts[0]
+        if target_part != s:
+            return parse_date_str(target_part, is_end=is_end)
 
-    match_yr = re.search(r'\b(20\d{2}|19\d{2})\b', date_str)
-    if match_yr:
-        try:
-            return datetime.datetime(int(match_yr.group(1)), 12 if is_end else 1, 1)
-        except ValueError:
-            pass
+    # 3. Quarter formats like "Q1 2022" or "2022 Q3"
+    q_match = re.search(r"\bq([1-4])\b.*?(\b\d{4}\b)", s) or re.search(r"(\b\d{4}\b).*?\bq([1-4])\b", s)
+    if q_match:
+        groups = q_match.groups()
+        q_num = int(groups[0] if groups[0] in ["1", "2", "3", "4"] else groups[1])
+        yr = _normalize_year(groups[1] if groups[0] in ["1", "2", "3", "4"] else groups[0])
+        if yr:
+            q_month = {1: 1 if not is_end else 3, 2: 4 if not is_end else 6, 3: 7 if not is_end else 9, 4: 10 if not is_end else 12}[q_num]
+            return datetime.datetime(yr, q_month, 1)
+
+    # 4. YYYY-MM or YYYY/MM or YYYY.MM
+    ym_match = re.search(r"\b(19\d{2}|20\d{2})[/\-.](\d{1,2})\b", s)
+    if ym_match:
+        yr = _normalize_year(ym_match.group(1))
+        mo = int(ym_match.group(2))
+        if yr and 1 <= mo <= 12:
+            return datetime.datetime(yr, mo, 1)
+
+    # 5. MM/YYYY or MM-YYYY or MM.YYYY (including 2-digit year)
+    my_match = re.search(r"\b(\d{1,2})[/\-.](\d{2,4})\b", s)
+    if my_match:
+        mo = int(my_match.group(1))
+        yr = _normalize_year(my_match.group(2))
+        if yr and 1 <= mo <= 12:
+            return datetime.datetime(yr, mo, 1)
+
+    # 6. English month name/abbreviation + Year (e.g., "May 2020", "Sept 2019", "2020 Aug")
+    for m_key, m_val in MONTH_MAP.items():
+        if re.search(rf"\b{re.escape(m_key)}\b", s):
+            yr_match = re.search(r"\b(\d{2,4})\b", s)
+            if yr_match:
+                yr = _normalize_year(yr_match.group(1))
+                if yr:
+                    return datetime.datetime(yr, m_val, 1)
+
+    # 7. Standalone 4-digit year (e.g., "2018")
+    yr_only = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if yr_only:
+        yr = _normalize_year(yr_only.group(1))
+        if yr:
+            return datetime.datetime(yr, 12 if is_end else 1, 1)
+
     return None
 
 def calculate_deterministic_timeline(timeline_data: dict) -> dict:
@@ -381,10 +466,9 @@ def calculate_deterministic_timeline(timeline_data: dict) -> dict:
     total_years = round(ft_months / 12.0, 1)
     intern_years = round(in_months / 12.0, 1)
 
-    if total_years == 0.0 and not merged_ft:
-        stated_exp = float(timeline_data.get("stated_total_experience_years", 0.0) or 0.0)
-        if stated_exp > 0.0:
-            total_years = round(stated_exp, 1)
+    stated_exp = float(timeline_data.get("stated_total_experience_years", 0.0) or 0.0)
+    if total_years == 0.0 and stated_exp > 0.0:
+        total_years = round(stated_exp, 1)
 
     exp_gaps = []
     for i in range(len(merged_ft) - 1):
@@ -392,7 +476,7 @@ def calculate_deterministic_timeline(timeline_data: dict) -> dict:
         next_start = merged_ft[i + 1][0]
         if next_start > curr_end:
             gap_m = (next_start.year - curr_end.year) * 12 + (next_start.month - curr_end.month) - 1
-            if gap_m >= 2:
+            if gap_m >= 3:
                 exp_gaps.append(f"Gap of {gap_m} months between {curr_end.strftime('%b %Y')} and {next_start.strftime('%b %Y')}")
 
     if not exp_gaps:
@@ -435,23 +519,23 @@ def extract_text_with_ocr(uploaded_file) -> str:
     if file_ext == 'pdf':
         doc = fitz.open(stream=uploaded_file.read(), filetype="pdf")
         for page in doc:
-            page_text = page.get_text("text")
+            page_text = page.get_text("text", sort=True)
             if len(page_text.strip()) < 20 and HAS_OCR:
                 pix = page.get_pixmap()
                 img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                 page_text = pytesseract.image_to_string(img)
             text += page_text + "\n"
-        return text
+        return normalize_extracted_text(text)
     elif file_ext == 'docx':
         doc = docx.Document(uploaded_file)
         paragraphs_text = [para.text for para in doc.paragraphs if para.text.strip()]
         tables_text = [" | ".join([cell.text.strip() for cell in row.cells if cell.text.strip()]) for table in doc.tables for row in table.rows]
-        return "\n".join(paragraphs_text + [t for t in tables_text if t])
+        return normalize_extracted_text("\n".join(paragraphs_text + [t for t in tables_text if t]))
     elif file_ext == 'txt':
-        return uploaded_file.read().decode('utf-8', errors='ignore')
+        return normalize_extracted_text(uploaded_file.read().decode('utf-8', errors='ignore'))
     elif file_ext in ['png', 'jpg', 'jpeg'] and HAS_OCR:
         img = Image.open(uploaded_file)
-        return pytesseract.image_to_string(img)
+        return normalize_extracted_text(pytesseract.image_to_string(img))
     return text
 
 def extract_jd_requirements(jd_text: str, groq_api_key: str) -> dict:
@@ -561,7 +645,7 @@ Return ONLY valid JSON:
             model=MODEL_VERSION,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             temperature=0.0,
-            max_tokens=1000
+            max_tokens=1500
         )
         content = completion.choices[0].message.content.strip()
         if "```json" in content:
@@ -588,7 +672,7 @@ def apply_fully_dynamic_guardrails(jd_analysis, det_analysis, combined_rule_eval
                 combined_rule_evals[r_name] = {
                     "result": "Partial Match",
                     "confidence": "85%",
-                    "reasoning": f"Flagged: Candidate has strong senior experience but {len(exp_gaps)} employment gaps detected."
+                    "reasoning": f"Flagged: {len(exp_gaps)} employment gap(s) detected in timeline."
                 }
 
     experience_failed = False
@@ -602,21 +686,21 @@ def apply_fully_dynamic_guardrails(jd_analysis, det_analysis, combined_rule_eval
                     "reasoning": f"Dynamic Guardrail: Exp ({candidate_tot_exp}y) < JD requirement ({min_req_exp}y)."
                 }
 
-    failed_rule_count = sum(1 for r_name, r_data in combined_rule_evals.items() if str(r_data.get("result", "")).lower() == "fail")
-    total_rules = len(combined_rule_evals)
+    failed_rule_count = sum(1 for r_data in combined_rule_evals.values() if str(r_data.get("result", "")).lower() == "fail")
+    total_rules = max(len(combined_rule_evals), 1)
     
-    if experience_failed or (failed_rule_count >= max(1, total_rules // 2)):
+    if experience_failed or (failed_rule_count > total_rules / 2.0):
         recommendation = "Reject"
         overall_score = min(overall_score, 39.0 if experience_failed else 45.0)
-        summary = "Candidate rejected via dynamic guardrails (Exp shortfall or major rule failures)."
-    elif has_real_gaps:
+        summary = "Candidate rejected via dynamic guardrails (Exp shortfall or majority rule failures)."
+    elif has_real_gaps and overall_score >= 70:
         recommendation = "Consider / Request Updated CV"
-        overall_score = min(overall_score, 75.0)
-        summary = f"Candidate has strong overall experience ({candidate_tot_exp} yrs), but {len(exp_gaps)} career gaps were detected that require recruiter clarification."
+        overall_score = min(overall_score, 78.0)
+        summary = f"Strong match ({candidate_tot_exp} yrs exp), but {len(exp_gaps)} career gap(s) require recruiter clarification."
     elif overall_score >= 80 and failed_rule_count == 0:
         recommendation = "Strong Hire"
         summary = "Candidate meets all criteria excellently and qualifies as a strong hire."
-    elif overall_score >= 40:
+    elif overall_score >= 45:
         recommendation = "Consider / Request Updated CV"
         summary = "Candidate demonstrates a moderate match and warrants further evaluation or clarification."
     else:
@@ -720,7 +804,7 @@ with step1:
             jd_text = extract_text_with_ocr(jd_file)
             st.success(f"✅ Loaded JD: **{jd_file.name}**")
     else:
-        jd_text = st.text_area("Paste JD Content", height=200, key=f"jd_textarea_{counter}")
+        jd_text = normalize_extracted_text(st.text_area("Paste JD Content", height=200, key=f"jd_textarea_{counter}"))
 
     st.session_state.jd_text_val = jd_text
     st.session_state.jd_name_val = jd_file.name if (jd_file and hasattr(jd_file, 'name')) else "Pasted JD Text"
@@ -748,7 +832,7 @@ with step2:
                 cv_text = extract_text_with_ocr(cv_file)
                 st.success(f"✅ Loaded Resume: **{cv_file.name}**")
         else:
-            cv_text = st.text_area("Paste Candidate Resume Content", height=200, key=f"cv_textarea_{counter}")
+            cv_text = normalize_extracted_text(st.text_area("Paste Candidate Resume Content", height=200, key=f"cv_textarea_{counter}"))
 
         st.session_state.cv_text_val = cv_text
         st.session_state.candidate_name_val = candidate_name
@@ -856,15 +940,24 @@ with step4:
 
                 cv_lang_check = detect_language_fast(pre_masked_cv, groq_api_key)
                 jd_lang_check = detect_language_fast(pre_masked_jd, groq_api_key)
-                is_non_english = ("english" not in cv_lang_check.lower()) or ("english" not in jd_lang_check.lower())
+                cv_is_english = "english" in cv_lang_check.lower()
+                jd_is_english = "english" in jd_lang_check.lower()
+                is_non_english = (not cv_is_english) or (not jd_is_english)
 
                 if is_non_english:
                     with st.spinner(f"🌐 Non-English document detected ({cv_lang_check} / {jd_lang_check}). Language translation in progress..."):
-                        translated_cv, detected_cv_lang, timeline_data = translate_and_extract_cv_structure(pre_masked_cv, groq_api_key)
-                        translated_jd, detected_jd_lang = detect_and_translate_jd(pre_masked_jd, groq_api_key)
+                        translated_cv, detected_cv_lang, timeline_data = translate_and_extract_cv_structure(
+                            pre_masked_cv, groq_api_key, is_english=cv_is_english
+                        )
+                        if not jd_is_english:
+                            translated_jd, detected_jd_lang = detect_and_translate_jd(pre_masked_jd, groq_api_key)
+                        else:
+                            translated_jd, detected_jd_lang = pre_masked_jd, "English"
                 else:
                     with st.spinner("⚙️ Extracting structured timelines and running deterministic evaluation..."):
-                        translated_cv, detected_cv_lang, timeline_data = translate_and_extract_cv_structure(pre_masked_cv, groq_api_key)
+                        translated_cv, detected_cv_lang, timeline_data = translate_and_extract_cv_structure(
+                            pre_masked_cv, groq_api_key, is_english=True
+                        )
                         translated_jd, detected_jd_lang = pre_masked_jd, "English"
 
                 with st.spinner("🔒 Masking remaining linguistic PII and calculating deterministic career metrics..."):
@@ -943,7 +1036,6 @@ with step4:
                         "word_file_io": word_file_io
                     }
                     
-                    # Remove CV & JD values and reset step statuses to Missing/Locked
                     st.session_state.jd_text_val = ""
                     st.session_state.cv_text_val = ""
                     st.session_state.jd_name_val = "Pasted JD Text"
@@ -994,7 +1086,7 @@ with step4:
             if overall_score >= 80 and not has_gaps:
                 conclusion_html = "✅ High Potential / Ready for Interview"
                 next_step_msg = "Strong alignment with core JD requirements. Recommend scheduling an initial technical interview."
-            elif has_gaps or overall_score >= 40:
+            elif has_gaps or overall_score >= 45:
                 conclusion_html = "⚠️ Moderate Match / Needs Clarification (Gaps Detected)"
                 gap_str = ", ".join(exp_gaps_list) if has_gaps else "employment timeline"
                 next_step_msg = f"Candidate demonstrates strong technical alignment. Do not reject immediately, but probe into the following gaps during initial screening: {gap_str}."
@@ -1016,7 +1108,7 @@ with step4:
             st.markdown(f"1. **Next Step:** {next_step_msg}")
             
             failed_rules = [r_name for r_name, r_data in rule_evals.items() if str(r_data.get("result", "")).lower() in ["fail", "partial match"]]
-            weak_areas = ", ".join(failed_rules) if failed_rules else "Technical & Domain Competency, Overall Profile Fit"
+            weak_areas = ", ".join(failed_rules) if failed_rules else "None"
             st.markdown(f"2. **Missing/Weak Areas to Probe:** {weak_areas}")
 
             ft_exp = format_time_gap(det_analysis.get('fulltime_experience_years', 0.0))
